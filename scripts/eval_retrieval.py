@@ -28,7 +28,7 @@ SETUPS = [
 def main() -> None:
     qs = load_questions(settings.data_dir / "financebench" / "questions.jsonl")
     splits = json.load(open("eval/splits.json"))
-    client = QdrantClient(settings.qdrant_url)
+    client = QdrantClient(settings.qdrant_url, api_key=settings.qdrant_api_key or None)
     rows = []
     for scope in ["shared", "single"]:
         for mode, rr in SETUPS:

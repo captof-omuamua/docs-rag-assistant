@@ -1,0 +1,56 @@
+# Lambda version of the API image. Same app layer as `Dockerfile` (built first as docs-rag-assistant:dev),
+# plus: AWS Lambda Web Adapter, the search model baked in, and a start-up wrapper for secrets.
+#
+# Local build:  infra/scripts/stage_model.sh && docker build -f Dockerfile.lambda -t docs-rag-assistant:lambda .
+# CI build:     docker build -f Dockerfile.lambda --build-arg MODEL_SOURCE=download ...
+ARG BASE=docs-rag-assistant:dev
+# "local" = copy infra/build/hf (staged from the owner's cache); "download" = fetch from Hugging Face.
+ARG MODEL_SOURCE=local
+# Exact Hugging Face commit of the search model (same one as the local cache the image is tested with).
+ARG MODEL_REVISION=97b0c614be4d77ee51c0cef4e5f07c00f9eb65b3
+
+# Web Adapter binary, pinned (never :latest). It turns Lambda events into plain HTTP calls to uvicorn.
+FROM public.ecr.aws/awsguru/aws-lambda-adapter:1.1.0 AS adapter
+
+# Model source 1: the staged local copy.
+FROM ${BASE} AS model-local
+COPY infra/build/hf /model/hf
+
+# Model source 2: download the one model from Hugging Face (used by GitHub Actions).
+FROM ${BASE} AS model-download
+USER root
+ARG MODEL_REVISION
+RUN HF_HOME=/model/hf MODEL_REVISION=${MODEL_REVISION} python -c "import os; from huggingface_hub import snapshot_download; snapshot_download('Qwen/Qwen3-Embedding-0.6B', revision=os.environ['MODEL_REVISION'])"
+
+# Pick one of the two with the MODEL_SOURCE build arg.
+FROM model-${MODEL_SOURCE} AS model
+
+FROM ${BASE}
+USER root
+COPY --from=adapter /lambda-adapter /opt/extensions/lambda-adapter
+# boto3 is only for reading Parameter Store in entry.py.
+RUN pip install --no-cache-dir boto3
+# Lambda runs the image as its own user id, not ours: files must be readable by everyone.
+# (--chmod on COPY, not a later RUN chmod: a RUN would copy the 1.2 GB model into a second layer.)
+COPY --from=model --chmod=a+rX /model/hf /app/hf
+COPY --chmod=a+rX infra/lambda/entry.py /app/entry.py
+
+# Lambda's disk is read-only except /tmp, so anything that writes goes there.
+# HF_HUB_OFFLINE=1: the model is in the image, never downloaded at run time.
+ENV HF_HOME=/app/hf \
+    HF_HUB_OFFLINE=1 \
+    HOME=/tmp \
+    XDG_CACHE_HOME=/tmp/.cache \
+    GRADIO_TEMP_DIR=/tmp/gradio \
+    GRADIO_ANALYTICS_ENABLED=False \
+    RAG_REQUEST_LOG=/tmp/requests.jsonl \
+    PORT=8080 \
+    AWS_LWA_PORT=8080 \
+    AWS_LWA_READINESS_CHECK_PATH=/health \
+    AWS_LWA_INVOKE_MODE=buffered
+
+# Non-root, like the base image. (Lambda overrides the user id anyway.)
+USER app
+# Reset the base image's health check: Lambda does not use it.
+HEALTHCHECK NONE
+CMD ["python", "/app/entry.py"]

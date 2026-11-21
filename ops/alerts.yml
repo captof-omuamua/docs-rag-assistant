@@ -1,0 +1,26 @@
+groups:
+  - name: docs-rag
+    rules:
+      # Backend failures only: caller mistakes (too long, rate limit, budget) are not outages.
+      - alert: HighErrorRate
+        expr: |
+          sum(rate(rag_requests_total{outcome=~"error:.*", outcome!~"error:(too_long|over_rate|over_budget)"}[5m]))
+            / sum(rate(rag_requests_total[5m])) > 0.05
+        for: 5m
+        labels: {severity: page}
+        annotations:
+          summary: "More than 5% of chat requests failed for 5 minutes"
+
+      - alert: SlowAnswers
+        expr: histogram_quantile(0.95, sum(rate(rag_request_seconds_bucket[5m])) by (le)) > 30
+        for: 5m
+        labels: {severity: warn}
+        annotations:
+          summary: "p95 answer time is above 30 s"
+
+      # The service exports its own cap, so this follows RAG_DAILY_USD_CAP.
+      - alert: DailySpendHigh
+        expr: rag_daily_spend_usd / rag_daily_cap_usd > 0.8
+        labels: {severity: warn}
+        annotations:
+          summary: "Today's spend passed 80% of the daily cap"

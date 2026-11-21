@@ -8,17 +8,25 @@
    the source it names. Only checked facts are shown as citations.
 """
 
-import json
 import re
+import threading
+import time
 from dataclasses import dataclass, field
 
-import openai
 from qdrant_client import QdrantClient
 
 from docs_rag.config import settings
-from docs_rag.llm import chat
+from docs_rag.llm import LLMError, chat, set_context
 from docs_rag.metrics import numbers
 from docs_rag.retrieve import Hit, rerank, search
+
+# The embedding and reranking models share one GPU and are not safe to call from several
+# threads at once, so every search / rerank / token-count call takes this lock. LLM calls do not.
+_GPU_LOCK = threading.Lock()
+
+# Output limits for Claude models: thinking counts toward the limit, so they are much larger.
+ANTHROPIC_MAX_TOKENS = {"answer": 8000, "plan": 2000}
+LOCAL_MAX_TOKENS = {"answer": 1024, "plan": 200}  # v1 values, kept for vllm / openai
 
 REFUSAL = "I can't find the answer to that in the documents."
 
@@ -51,8 +59,9 @@ PLAN_SCHEMA = {
     "additionalProperties": False,
 }
 
-# Prompt budget for the passages, in tokens: with ~400 tokens of instructions and up to 1,024
-# tokens of answer, this stays inside vLLM's 5,632-token window (scripts/serve_llm.sh).
+# v1 default of the passage budget, in tokens (settings.context_tokens has the same default and
+# is what answer() uses): with ~400 tokens of instructions and up to 1,024 tokens of answer,
+# this stays inside vLLM's 5,632-token window (scripts/serve_llm.sh).
 MAX_CONTEXT_TOKENS = 4000
 
 # Field order matters: the model writes JSON top to bottom, so it collects the facts and does
@@ -98,8 +107,73 @@ class Answer:
     plan: list[str] = field(default_factory=list)  # extra search queries, if any
     sources: list[Hit] = field(default_factory=list)
     top_score: float = 0.0
+    # Cost of ALL LLM calls of the question (plan + answer + retry). v1 counted only the last
+    # call; the local model costs 0 per call, so the saved v1 rows are unaffected.
     cost_usd: float = 0.0
     seconds: float = 0.0
+    timings: dict = field(default_factory=dict)  # seconds per stage, summed over rounds
+    n_calls: int = 0
+    in_tokens: int = 0
+    out_tokens: int = 0
+    errors: list[str] = field(default_factory=list)  # LLMError kinds that were caught
+
+
+STAGES = ("search", "rerank", "plan", "read", "check")
+
+
+@dataclass
+class _Tally:
+    """Running totals for one question, filled while answer() works through its steps."""
+
+    timings: dict = field(default_factory=lambda: dict.fromkeys(STAGES, 0.0))
+    n_calls: int = 0
+    in_tokens: int = 0
+    out_tokens: int = 0
+    cost_usd: float = 0.0
+    errors: list[str] = field(default_factory=list)
+
+    def add_answer(self, a: "Answer") -> None:
+        """Fold in one generate() result."""
+        self.n_calls += a.n_calls
+        self.in_tokens += a.in_tokens
+        self.out_tokens += a.out_tokens
+        self.cost_usd += a.cost_usd
+        self.errors += a.errors
+        for k, v in a.timings.items():
+            self.timings[k] = self.timings.get(k, 0.0) + v
+
+    def close(self, a: "Answer") -> "Answer":
+        """Write the totals onto the final answer."""
+        a.timings = {k: round(v, 3) for k, v in self.timings.items()}
+        a.n_calls, a.in_tokens, a.out_tokens = self.n_calls, self.in_tokens, self.out_tokens
+        a.cost_usd, a.errors = self.cost_usd, list(self.errors)
+        return a
+
+
+def _locked(tally: _Tally | None, stage: str, fn, *args):
+    """Call fn(*args) under the GPU lock and add its run time (not the wait) to the stage."""
+    with _GPU_LOCK:
+        t = time.time()
+        out = fn(*args)
+        if tally is not None:
+            tally.timings[stage] += time.time() - t
+    return out
+
+
+def _llm_kwargs(provider: str | None, effort: str | None, timed: bool) -> dict:
+    """effort/timed only matter for Claude; other providers get exactly the v1 call."""
+    if (provider or settings.llm_provider) == "anthropic":
+        return {"effort": effort, "timed": timed}
+    return {}
+
+
+def _max_tokens(provider: str | None, step: str) -> int:
+    limits = (
+        ANTHROPIC_MAX_TOKENS
+        if (provider or settings.llm_provider) == "anthropic"
+        else LOCAL_MAX_TOKENS
+    )
+    return limits[step]
 
 
 def _norm(s: str) -> str:
@@ -144,13 +218,44 @@ def _count_tokens(text: str) -> int:
     return len(embedder(settings.embed_model).tokenizer(text)["input_ids"])
 
 
-def plan_queries(question: str, provider: str | None, model: str | None) -> list[str]:
+def plan_queries(
+    question: str,
+    provider: str | None,
+    model: str | None,
+    effort: str | None = None,
+    timed: bool = False,
+    tally: _Tally | None = None,
+) -> list[str]:
     """Ask the LLM which figures the question needs, as search queries."""
+    set_context(step="plan")
+    t = time.time()
     try:
-        d = chat(PLAN_SYSTEM, f"Question: {question}", PLAN_SCHEMA, provider, model, 200).data
-    except (json.JSONDecodeError, openai.BadRequestError):
+        r = chat(
+            PLAN_SYSTEM,
+            f"Question: {question}",
+            PLAN_SCHEMA,
+            provider,
+            model,
+            _max_tokens(provider, "plan"),
+            **_llm_kwargs(provider, effort, timed),
+        )
+    except LLMError as e:  # bad JSON, prompt too long, refusal, cut-off...: plan without extras
+        if tally is not None:
+            info = getattr(e, "info", None) or {}
+            tally.n_calls += 1
+            tally.in_tokens += info.get("in", 0)
+            tally.out_tokens += info.get("out", 0)
+            tally.cost_usd += getattr(e, "usd", 0.0)
+            tally.errors.append(e.kind)
+            tally.timings["plan"] += time.time() - t
         return []
-    return [q for q in d.get("queries", []) if q.strip()][:4]
+    if tally is not None:
+        tally.n_calls += 1
+        tally.in_tokens += r.input_tokens
+        tally.out_tokens += r.output_tokens
+        tally.cost_usd += r.cost_usd
+        tally.timings["plan"] += time.time() - t
+    return [q for q in r.data.get("queries", []) if q.strip()][:4]
 
 
 def search_more(
@@ -159,13 +264,17 @@ def search_more(
     queries: list[str],
     rerank_model: str,
     per_query: int = 2,
+    tally: _Tally | None = None,
 ) -> list[Hit]:
     """Search for each query inside the filings the question's own top hits came from."""
     docs = list(dict.fromkeys(h.doc_name for h in anchor[:3]))
     found = []
     for q in queries:
-        hits = search(client, settings.collection, q, settings.embed_model, "dense", 20, docs)
-        found += rerank(q, hits, rerank_model, per_query)
+        hits = _locked(
+            tally, "search", search,
+            client, settings.collection, q, settings.embed_model, "dense", 20, docs,
+        )  # fmt: skip
+        found += _locked(tally, "rerank", rerank, q, hits, rerank_model, per_query)
     return found
 
 
@@ -178,6 +287,12 @@ def build_prompt(question: str, hits: list[Hit]) -> str:
     return "\n\n".join(blocks) + f"\n\nQuestion: {question}"
 
 
+def _fit(hits: list[Hit]) -> list[Hit]:
+    """fit_budget under the GPU lock: counting tokens uses the embedder's tokenizer."""
+    with _GPU_LOCK:
+        return fit_budget(hits, _count_tokens, settings.context_tokens)
+
+
 def answer(
     question: str,
     client: QdrantClient | None = None,
@@ -186,37 +301,44 @@ def answer(
     mode: str = "dense",
     rerank_model: str | None = None,
     threshold: float = 0.0,
-    top_k: int = 5,
+    top_k: int | None = None,
     provider: str | None = None,
     model: str | None = None,
     strategy: str = "single",
+    effort: str | None = None,
+    timed: bool = False,
 ) -> Answer:
     """strategy: "single" = one search; "plan" = also search for each figure the LLM says the
     question needs; "plan+retry" = and if it still lacks a figure, search for it once more."""
-    client = client or QdrantClient(settings.qdrant_url)
-    rerank_model = rerank_model or settings.rerank_model
-    hits = search(
-        client,
-        settings.collection,
-        question,
-        settings.embed_model,
-        mode,
-        50,
-        include_docs,
-        exclude_companies,
+    client = client or QdrantClient(
+        settings.qdrant_url, api_key=settings.qdrant_api_key or None
     )
-    hits = rerank(question, hits, rerank_model, top_k)
+    if rerank_model is None:  # "" is kept: it means no reranker
+        rerank_model = settings.rerank_model
+    top_k = settings.top_k if top_k is None else top_k
+    tally = _Tally()
+    extra_kw = {"effort": effort, "timed": timed} if (effort is not None or timed) else {}
+    hits = _locked(
+        tally, "search", search,
+        client, settings.collection, question, settings.embed_model, mode, 50,
+        include_docs, exclude_companies,
+    )  # fmt: skip
+    hits = _locked(tally, "rerank", rerank, question, hits, rerank_model, top_k)
     top = hits[0].score if hits else 0.0
     if top < threshold:
-        return Answer(REFUSAL, True, "low_retrieval_score", sources=hits, top_score=top)
+        refusal = Answer(REFUSAL, True, "low_retrieval_score", sources=hits, top_score=top)
+        return tally.close(refusal)
     if strategy == "single":
-        return generate(question, hits, provider, model)
+        ans = generate(question, hits, provider, model, **extra_kw)
+        tally.add_answer(ans)
+        return tally.close(ans)
 
     # Plan: best 3 question hits first, then the hits for each needed figure, then the rest.
-    queries = plan_queries(question, provider, model)
-    extra = search_more(client, hits, queries, rerank_model)
-    context = fit_budget(hits[:3] + extra + hits[3:], _count_tokens)
-    ans = generate(question, context, provider, model)
+    queries = plan_queries(question, provider, model, effort, timed, tally)
+    extra = search_more(client, hits, queries, rerank_model, tally=tally)
+    context = _fit(hits[:3] + extra + hits[3:])
+    ans = generate(question, context, provider, model, **extra_kw)
+    tally.add_answer(ans)
     ans.plan = queries
 
     if strategy == "plan+retry" and ans.refused and ans.raw.get("missing"):
@@ -225,40 +347,73 @@ def answer(
             for f in ans.raw.get("facts", [])
             if 1 <= f.get("source", 0) <= len(context)
         ]
-        more = search_more(client, hits, ans.raw["missing"][:3], rerank_model)
+        more = search_more(client, hits, ans.raw["missing"][:3], rerank_model, tally=tally)
         retry = generate(
-            question, fit_budget(cited + hits[:2] + more + context, _count_tokens), provider, model
-        )
+            question, _fit(cited + hits[:2] + more + context), provider, model,
+            step="retry", **extra_kw,
+        )  # fmt: skip
+        tally.add_answer(retry)
         retry.plan = queries + ["(retry) " + m for m in ans.raw["missing"][:3]]
         retry.seconds += ans.seconds
-        return retry
-    return ans
+        return tally.close(retry)
+    return tally.close(ans)
 
 
-def generate(
-    question: str, hits: list[Hit], provider: str | None = None, model: str | None = None
-) -> Answer:
-    """The LLM step on its own: answer from the given passages (used directly by the
-    gold-page diagnostic, which skips retrieval)."""
+def prepare(question: str, hits: list[Hit]) -> tuple[str, str]:
+    """The (system, user) prompt pair for one question; the batch job builds requests from it."""
+    return SYSTEM, build_prompt(question, hits)
+
+
+def finish(data: dict, hits: list[Hit], *, cost_usd: float = 0.0, seconds: float = 0.0) -> Answer:
+    """Check the LLM's JSON against the sources and decide: cited answer or refusal."""
     top = hits[0].score if hits else 0.0
-    try:
-        reply = chat(SYSTEM, build_prompt(question, hits), SCHEMA, provider, model)
-    except (json.JSONDecodeError, openai.BadRequestError):  # bad JSON or prompt too long
-        return Answer(REFUSAL, True, "llm_error", sources=hits, top_score=top)
-    d = reply.data
     cites = [
         Citation(
             f["source"], hits[f["source"] - 1].doc_name, hits[f["source"] - 1].pages, f["quote"]
         )
-        for f in d.get("facts", [])
+        for f in data.get("facts", [])
         if 1 <= f.get("source", 0) <= len(hits)
         and quote_found(f["quote"], hits[f["source"] - 1].context)
     ]
-    common = dict(
-        raw=d, sources=hits, top_score=top, cost_usd=reply.cost_usd, seconds=reply.seconds
-    )
-    if not d.get("answerable"):
+    common = dict(raw=data, sources=hits, top_score=top, cost_usd=cost_usd, seconds=seconds)
+    if not data.get("answerable"):
         return Answer(REFUSAL, True, "model_unanswerable", **common)
     if not cites:
         return Answer(REFUSAL, True, "no_verified_quote", **common)
-    return Answer(d["answer"], False, "answered", cites, **common)
+    return Answer(data["answer"], False, "answered", cites, **common)
+
+
+def generate(
+    question: str,
+    hits: list[Hit],
+    provider: str | None = None,
+    model: str | None = None,
+    effort: str | None = None,
+    timed: bool = False,
+    step: str = "answer",
+) -> Answer:
+    """The LLM step on its own: answer from the given passages (used directly by the
+    gold-page diagnostic, which skips retrieval)."""
+    top = hits[0].score if hits else 0.0
+    system, user = prepare(question, hits)
+    set_context(step=step)
+    t = time.time()
+    try:
+        reply = chat(
+            system, user, SCHEMA, provider, model,
+            _max_tokens(provider, "answer"), **_llm_kwargs(provider, effort, timed),
+        )  # fmt: skip
+    except LLMError as e:  # bad JSON, prompt too long, refusal, cut-off, API failure
+        read = time.time() - t
+        info = getattr(e, "info", None) or {}  # a failed call can still have cost tokens
+        return Answer(
+            REFUSAL, True, "llm_error", sources=hits, top_score=top,
+            cost_usd=getattr(e, "usd", 0.0), timings={"read": read}, n_calls=1,
+            in_tokens=info.get("in", 0), out_tokens=info.get("out", 0), errors=[e.kind],
+        )  # fmt: skip
+    read = time.time() - t
+    t = time.time()
+    ans = finish(reply.data, hits, cost_usd=reply.cost_usd, seconds=reply.seconds)
+    ans.timings = {"read": read, "check": time.time() - t}
+    ans.n_calls, ans.in_tokens, ans.out_tokens = 1, reply.input_tokens, reply.output_tokens
+    return ans

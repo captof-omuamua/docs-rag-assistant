@@ -21,3 +21,17 @@ jobs:
         run: ruff check .
       - name: Test (CPU only; GPU stages run on the laptop and commit their reports)
         run: pytest -q
+      - name: Quality gate (replay on the small made-up fixture; skipped until the script exists)
+        run: |
+          if [ -f scripts/gate.py ] && [ -d tests/fixtures/mini ]; then
+            python scripts/gate.py --replay tests/fixtures/mini
+          else
+            echo "gate script or fixture not present yet; skipping"
+          fi
+
+  docker-build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the image (no push)
+        run: docker build -t docs-rag-assistant:ci .

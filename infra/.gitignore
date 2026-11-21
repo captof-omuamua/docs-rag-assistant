@@ -1,0 +1,12 @@
+# Local Terraform files and the staged model (never commit these).
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfplan
+build/
+
+# Local variable values (e-mail address, URLs): never commit.
+*.tfvars
+
+# Backend bucket name (holds the account id): copy backend.hcl.example and fill it in.
+backend.hcl

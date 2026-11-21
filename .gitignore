@@ -10,3 +10,10 @@ __pycache__/
 data/
 outputs/
 logs/
+recordings/
+reports/v2/
+eval/injection_cases.jsonl
+eval/gate_baseline.json
+
+# Local spend record written by scripts/run_stage1.py
+spend_log.csv

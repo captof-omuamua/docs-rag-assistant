@@ -44,7 +44,9 @@ def main() -> None:
     chunks = load_chunks(chunks_path)
     print(f"{len(chunks)} chunks from {len({c.doc_name for c in chunks})} filings", flush=True)
 
-    client = QdrantClient(settings.qdrant_url, timeout=120)
+    client = QdrantClient(
+        settings.qdrant_url, api_key=settings.qdrant_api_key or None, timeout=120
+    )
     create_collection(client, settings.collection, dim=1024)
     t = time.time()
     index_chunks(client, settings.collection, chunks, meta, settings.embed_model)

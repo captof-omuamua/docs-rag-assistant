@@ -108,7 +108,9 @@ def gold_hits(client: QdrantClient, collection: str, doc_name: str, pages: list[
     ]
 
 
-def rerank(query: str, hits: list[Hit], model: str, top_k: int = 5) -> list[Hit]:
+def rerank(query: str, hits: list[Hit], model: str | None, top_k: int = 5) -> list[Hit]:
+    if not model:  # no reranker: keep the search order (and its scores), load nothing
+        return hits[:top_k]
     if not hits:
         return []
     from docs_rag.models import reranker

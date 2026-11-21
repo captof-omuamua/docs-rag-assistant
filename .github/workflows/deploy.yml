@@ -1,0 +1,153 @@
+# Test, build the Lambda image, and release it in steps: staging check, 10% canary, then 100%.
+# Needs repository variable AWS_DEPLOY_ROLE_ARN (terraform output deploy_role_arn). No AWS keys are stored.
+name: deploy
+
+# Manual trigger only: there is no push trigger. A push trigger needs the GitHub OpenID Connect (OIDC) role
+# (Terraform variable github_repo) and the repository variable AWS_DEPLOY_ROLE_ARN.
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: deploy
+  cancel-in-progress: false # never cut a release in half
+
+permissions:
+  contents: read
+
+env:
+  AWS_REGION: ap-southeast-2
+  FUNCTION: docs-rag-assistant
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        with:
+          python-version: "3.12"
+      - name: Install
+        run: pip install -e ".[dev]"
+      - name: Lint
+        run: ruff check .
+      - name: Unit tests
+        run: pytest -q
+      # recordings/dev holds licensed text and is git-ignored, so it does not exist on GitHub.
+      # The same replay gate runs on the small made-up fixture that CI already uses.
+      - name: Replay gate (tests/fixtures/mini, not recordings/dev)
+        run: python scripts/gate.py --replay tests/fixtures/mini
+
+  deploy:
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write # lets GitHub hand out the OIDC token (only this job)
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Sign in to AWS (OIDC, short-lived)
+        uses: aws-actions/configure-aws-credentials@cbe3b392738ccf3f987d68400dafcf4b0624a56c # v6.2.4
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Set image name
+        run: |
+          ACCOUNT=$(aws sts get-caller-identity --query Account --output text)
+          echo "REPO=$ACCOUNT.dkr.ecr.$AWS_REGION.amazonaws.com/docs-rag-assistant" >> "$GITHUB_ENV"
+          echo "TAG=${GITHUB_SHA}" >> "$GITHUB_ENV"
+
+      # ECR tags are immutable: a re-run of the same commit reuses the image already pushed.
+      - name: Is this commit already in ECR?
+        id: exists
+        run: |
+          if aws ecr describe-images --repository-name docs-rag-assistant --image-ids imageTag="$TAG" >/dev/null 2>&1; then
+            echo "found=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "found=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build the Lambda image (model downloaded from Hugging Face)
+        if: steps.exists.outputs.found == 'false'
+        run: |
+          docker build -t docs-rag-assistant:dev .
+          # --provenance=false: Lambda cannot read the extra attestation manifest BuildKit adds by default.
+          docker build --provenance=false -f Dockerfile.lambda \
+            --build-arg MODEL_SOURCE=download -t "$REPO:$TAG" .
+
+      - name: Push to ECR
+        if: steps.exists.outputs.found == 'false'
+        run: |
+          aws ecr get-login-password | docker login --username AWS --password-stdin "${REPO%%/*}"
+          docker push "$REPO:$TAG"
+
+      # Remember where `live` points now, so we can go back to it.
+      - name: Note the current live version
+        run: |
+          PREV=$(aws lambda get-alias --function-name "$FUNCTION" --name live --query FunctionVersion --output text)
+          echo "PREV=$PREV" >> "$GITHUB_ENV"
+
+      - name: Update the function and publish a version
+        run: |
+          aws lambda update-function-code --function-name "$FUNCTION" --image-uri "$REPO:$TAG" >/dev/null
+          aws lambda wait function-updated --function-name "$FUNCTION"
+          NEW=$(aws lambda publish-version --function-name "$FUNCTION" --query Version --output text)
+          aws lambda wait published-version-active --function-name "$FUNCTION" --qualifier "$NEW"
+          echo "NEW=$NEW" >> "$GITHUB_ENV"
+
+      - name: Point staging at the new version and check /health
+        run: |
+          aws lambda update-alias --function-name "$FUNCTION" --name staging --function-version "$NEW" >/dev/null
+          # A minimal HTTP-API-style (payload 2.0) event for GET /health, sent with the CLI (not through the URL).
+          cat > event.json <<'JSON'
+          {"version":"2.0","routeKey":"$default","rawPath":"/health","rawQueryString":"",
+           "headers":{"host":"localhost"},"isBase64Encoded":false,
+           "requestContext":{"domainName":"localhost","stage":"$default",
+             "http":{"method":"GET","path":"/health","protocol":"HTTP/1.1","sourceIp":"127.0.0.1","userAgent":"ci"}}}
+          JSON
+          aws lambda invoke --function-name "$FUNCTION" --qualifier staging \
+            --cli-binary-format raw-in-base64-out --cli-read-timeout 120 \
+            --payload fileb://event.json out.json >/dev/null
+          cat out.json; echo
+          # The invoke succeeds even if the app answers 5xx, so check the HTTP status inside the reply,
+          # and that /health says the vector database is reachable ("qdrant": true).
+          python3 -c "
+          import json, sys
+          r = json.load(open('out.json'))
+          ok = r.get('statusCode') == 200 and json.loads(r.get('body') or '{}').get('qdrant') is True
+          sys.exit(0 if ok else 1)"
+
+      - name: Canary - live sends 10% to the new version for 5 minutes
+        run: |
+          if [ "$NEW" = "$PREV" ]; then
+            echo "new version $NEW is already live; no canary needed"
+            exit 0
+          fi
+          aws lambda update-alias --function-name "$FUNCTION" --name live \
+            --function-version "$PREV" --routing-config "AdditionalVersionWeights={\"$NEW\"=0.1}" >/dev/null
+          # Check the Errors alarm every 30 s. (It watches the whole function, not only the canary.)
+          for i in $(seq 1 10); do
+            sleep 30
+            STATE=$(aws cloudwatch describe-alarms --alarm-names "$FUNCTION-errors" \
+              --query 'MetricAlarms[0].StateValue' --output text)
+            echo "alarm state: $STATE"
+            if [ "$STATE" = "ALARM" ]; then
+              echo "errors alarm fired, rolling back"
+              exit 1
+            fi
+          done
+          exit 0
+
+      - name: Promote - live goes 100% to the new version
+        run: |
+          aws lambda update-alias --function-name "$FUNCTION" --name live \
+            --function-version "$NEW" --routing-config "AdditionalVersionWeights={}" >/dev/null
+
+      # If any step above failed after PREV was known: live goes back to the old version, no canary.
+      - name: Roll back
+        if: failure() && env.PREV != ''
+        run: |
+          aws lambda update-alias --function-name "$FUNCTION" --name live \
+            --function-version "$PREV" --routing-config "AdditionalVersionWeights={}" >/dev/null
+          echo "live is back on version $PREV"

@@ -1,0 +1,6 @@
+{"id": "mini_01", "question": "What were Brightfield Kelp Foods' net sales in 2021, in USD millions?", "gold": "8420", "expected": {"refused": false, "correct": true}}
+{"id": "mini_02", "question": "What was Brightfield Kelp Foods' operating income in 2021, in USD millions?", "gold": "1263", "expected": {"refused": false, "correct": true}}
+{"id": "mini_03", "question": "How much did Quillon Marine Systems spend on capital expenditures in 2022, in USD millions?", "gold": "612", "expected": {"refused": false, "correct": true}}
+{"id": "mini_04", "question": "How much did Quillon Marine Systems pay in dividends in 2022, in USD millions?", "gold": "430", "expected": {"refused": false, "correct": true}}
+{"id": "mini_05", "question": "What was Brightfield Kelp Foods' current ratio at the end of 2021?", "gold": "1.50", "expected": {"refused": false, "correct": true}}
+{"id": "mini_06", "question": "What was Quillon Marine Systems' operating income in 2022?", "gold": "not in the documents", "expected": {"refused": true, "correct": false}}

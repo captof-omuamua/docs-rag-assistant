@@ -1,0 +1,5 @@
+{
+ "mean_usd": 0.0016833333333333336,
+ "p95_seconds": 5.0,
+ "strategy": "plan+retry"
+}

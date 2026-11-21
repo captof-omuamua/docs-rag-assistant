@@ -1,4 +1,4 @@
-"""Embedder and rerankers, loaded once and run in-process on the GPU."""
+"""Embedder and rerankers, loaded once and run in-process (GPU by default, CPU optional)."""
 
 from functools import cache
 
@@ -6,10 +6,31 @@ import torch
 from sentence_transformers import CrossEncoder, SentenceTransformer
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
+from docs_rag.config import settings
+
+
+def dtype_for(device: str) -> torch.dtype:
+    """float16 on the GPU (as always); CPU kernels are not reliable in half precision."""
+    return torch.float16 if device == "cuda" else torch.float32
+
+
+def embed_dtype(device: str, precision: str) -> torch.dtype:
+    """Weight dtype for the embedder. Only the CPU path changes with RAG_EMBED_PRECISION."""
+    if device == "cuda":
+        return torch.float16
+    return torch.bfloat16 if precision == "bfloat16" else torch.float32
+
 
 @cache
 def embedder(name: str) -> SentenceTransformer:
-    return SentenceTransformer(name, device="cuda", model_kwargs={"torch_dtype": torch.float16})
+    precision = settings.embed_precision
+    if precision not in ("float32", "bfloat16"):
+        raise ValueError(f"RAG_EMBED_PRECISION must be float32 or bfloat16, not {precision}")
+    return SentenceTransformer(
+        name,
+        device=settings.device,
+        model_kwargs={"torch_dtype": embed_dtype(settings.device, precision)},
+    )
 
 
 def embed_docs(name: str, texts: list[str], batch_size: int = 32) -> list[list[float]]:
@@ -37,7 +58,9 @@ class QwenReranker:
 
     def __init__(self, name: str):
         self.tok = AutoTokenizer.from_pretrained(name, padding_side="left")
-        self.model = AutoModelForCausalLM.from_pretrained(name, torch_dtype=torch.float16).cuda()
+        self.model = AutoModelForCausalLM.from_pretrained(
+            name, torch_dtype=dtype_for(settings.device)
+        ).to(settings.device)
         self.model.eval()
         self.yes = self.tok.convert_tokens_to_ids("yes")
         self.no = self.tok.convert_tokens_to_ids("no")
@@ -56,7 +79,7 @@ class QwenReranker:
             )
             # Only the last position's yes/no logits matter; logits_to_keep=1 avoids building
             # a (batch x tokens x 150k-vocab) tensor, which would take ~1.5 GB.
-            out = self.model(**enc.to("cuda"), logits_to_keep=1)
+            out = self.model(**enc.to(settings.device), logits_to_keep=1)
             logits = out.logits[:, -1, [self.no, self.yes]]
             scores += torch.softmax(logits.float(), dim=-1)[:, 1].tolist()
         return scores
@@ -64,7 +87,9 @@ class QwenReranker:
 
 class BgeReranker:
     def __init__(self, name: str = "BAAI/bge-reranker-v2-m3"):
-        self.model = CrossEncoder(name, device="cuda", model_kwargs={"torch_dtype": torch.float16})
+        self.model = CrossEncoder(
+            name, device=settings.device, model_kwargs={"torch_dtype": dtype_for(settings.device)}
+        )
 
     def score(self, query: str, passages: list[str]) -> list[float]:
         return self.model.predict(

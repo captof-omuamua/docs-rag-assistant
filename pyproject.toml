@@ -9,6 +9,7 @@ authors = [{ name = "Sisir Kausthubh" }]
 # Light core: enough for the API, the eval maths and the CPU tests in CI.
 dependencies = [
     "fastapi>=0.115",
+    "python-multipart>=0.0.9",  # FastAPI needs it for the /ingest file upload
     "uvicorn>=0.30",
     "pydantic>=2.7",
     "pydantic-settings>=2.3",
@@ -16,6 +17,7 @@ dependencies = [
     "openai>=1.50",
     "anthropic>=0.40",
     "httpx>=0.27",
+    "prometheus-client>=0.20",
 ]
 
 [project.optional-dependencies]

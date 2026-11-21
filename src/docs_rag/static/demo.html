@@ -1,0 +1,184 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Filing Q&amp;A — live demo</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+<style>
+  :root { --bg: #F5F5EE; --text: #1b1b18; --muted: #5d5d55; --accent: #E8590C;
+          --line: #e2e2d8; --card: #ffffff; --ok: #2f7d32; --warn: #8a5a00; }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text);
+         font: 17px/1.55 Inter, system-ui, -apple-system, "Segoe UI", sans-serif; }
+  main { max-width: 880px; margin: 0 auto; padding: 40px 16px 56px; }
+  .eyebrow { color: var(--accent); font-weight: 600; font-size: .8rem; letter-spacing: .08em;
+             text-transform: uppercase; }
+  h1 { font-size: 2.1rem; line-height: 1.2; margin: 6px 0 10px; letter-spacing: -.01em; }
+  .lead { color: var(--muted); margin: 0 0 22px; max-width: 720px; }
+  .steps { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; margin: 0 0 22px; }
+  .step { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 12px;
+          font-size: .86rem; color: var(--muted); }
+  .step b { display: block; color: var(--text); font-size: .9rem; margin-bottom: 2px; }
+  .step i { font-style: normal; color: var(--accent); font-weight: 700; margin-right: 6px; }
+  .panel { background: var(--card); border: 1px solid var(--line); border-radius: 16px; padding: 22px;
+           box-shadow: 0 1px 2px rgba(0,0,0,.04), 0 8px 24px rgba(0,0,0,.04); }
+  label { display: block; font-weight: 600; font-size: .9rem; margin: 0 0 6px; }
+  .field { margin-bottom: 16px; }
+  input, textarea { width: 100%; padding: 12px 14px; font: inherit; color: var(--text);
+                    border: 1px solid var(--line); border-radius: 10px; background: #fcfcf9; }
+  input:focus, textarea:focus { outline: 2px solid rgba(232,89,12,.25); border-color: var(--accent); }
+  .examples { display: flex; flex-wrap: wrap; gap: 8px; margin: -4px 0 18px; }
+  .examples button { background: #fff7f1; color: #9a3a06; border: 1px solid #f6d3bd; border-radius: 999px;
+                     padding: 6px 12px; font: 500 .85rem Inter, system-ui, sans-serif; cursor: pointer; }
+  .examples button:hover { border-color: var(--accent); }
+  #ask { background: var(--accent); color: #fff; border: 0; border-radius: 10px; padding: 12px 26px;
+         font: 600 1rem Inter, system-ui, sans-serif; cursor: pointer; }
+  #ask:disabled { opacity: .6; cursor: wait; }
+  #status { margin-top: 18px; color: var(--muted); }
+  .error { color: #b00020; }
+  .answer { margin-top: 22px; }
+  .badge { display: inline-block; font-size: .75rem; font-weight: 700; letter-spacing: .05em;
+           text-transform: uppercase; border-radius: 999px; padding: 3px 10px; }
+  .badge.ok { background: #e7f3e8; color: var(--ok); }
+  .badge.no { background: #fbf0dc; color: var(--warn); }
+  .answer-text { font-size: 1.2rem; font-weight: 500; margin: 10px 0 4px; }
+  .reason { color: var(--muted); font-size: .9rem; }
+  h2 { font-size: 1rem; margin: 22px 0 8px; }
+  .cite { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 14px;
+          margin-top: 10px; }
+  .doc { font-weight: 600; }
+  .page { color: var(--muted); font-size: .88rem; margin-left: 8px; }
+  blockquote { margin: 8px 0 0; padding: 8px 12px; background: #faf9f4; border-left: 3px solid var(--accent);
+               border-radius: 0 8px 8px 0; font-family: ui-monospace, "SFMono-Regular", Menlo, monospace;
+               font-size: .85rem; white-space: pre-wrap; }
+  .meta { color: var(--muted); font-size: .85rem; margin-top: 14px; }
+  footer { color: var(--muted); font-size: .8rem; margin-top: 28px; }
+  @media (max-width: 680px) { .steps { grid-template-columns: repeat(2, 1fr); } h1 { font-size: 1.7rem; } }
+</style>
+</head>
+<body>
+<main>
+  <div class="eyebrow">Live demo · retrieval-augmented question answering</div>
+  <h1>Ask questions about company filings</h1>
+  <p class="lead">Answers come from US companies' annual and quarterly reports. Every quote in an answer
+     is checked against its source page, and the service refuses when the filings do not hold the answer.</p>
+
+  <div class="steps">
+    <div class="step"><b><i>1</i>Search</b>35,691 passages from the filings, by meaning</div>
+    <div class="step"><b><i>2</i>Answer</b>the model writes an answer with exact quotes</div>
+    <div class="step"><b><i>3</i>Check</b>code finds each quote in its source passage</div>
+    <div class="step"><b><i>4</i>Refuse</b>if a quote is not found or the answer is missing</div>
+  </div>
+
+  <div class="panel">
+    <form id="form">
+      <div class="field">
+        <label for="code">Access code</label>
+        <input id="code" type="password" autocomplete="off" placeholder="Ask the owner for a code">
+      </div>
+      <div class="field">
+        <label for="question">Question</label>
+        <textarea id="question" rows="2" maxlength="2000" placeholder="For example: What was 3M's total revenue in fiscal 2018?"></textarea>
+      </div>
+      <div class="examples" id="examples"></div>
+      <button id="ask" type="submit">Ask</button>
+    </form>
+    <div id="status" role="status"></div>
+    <div id="result"></div>
+  </div>
+
+  <footer>Runs on AWS Lambda behind a rate-limited API gateway; search index on Qdrant Cloud.
+    The first answer after a quiet spell can take up to a minute while the service wakes up.</footer>
+</main>
+<script>
+// Only these four questions are offered as examples; the last company is made up (a refusal case).
+const EXAMPLES = [
+  "What was Verizon's total debt at the end of 2022?",
+  "What was 3M's total revenue in fiscal 2018?",
+  "Did Adobe's operating margin improve in fiscal 2022?",
+  "What was Zorblax Corp's revenue in 2021?",
+];
+const $ = (id) => document.getElementById(id);
+let timer = null;
+
+// Small helper: make an element with text. textContent only, so model text can never become markup.
+function el(tag, text, cls) {
+  const e = document.createElement(tag);
+  if (text !== undefined) e.textContent = text;
+  if (cls) e.className = cls;
+  return e;
+}
+
+for (const q of EXAMPLES) {
+  const b = el("button", q);
+  b.type = "button";
+  b.onclick = () => { $("question").value = q; };
+  $("examples").appendChild(b);
+}
+
+function stopTimer() { clearInterval(timer); timer = null; }
+
+function showError(msg) {
+  stopTimer();
+  $("status").replaceChildren(el("span", msg, "error"));
+}
+
+// Draw the answer: a badge, the answer text, the refusal reason, citations, then model and total time.
+function render(d, elapsed) {
+  stopTimer();
+  $("status").replaceChildren();
+  const box = el("div", undefined, "answer");
+  box.append(d.refused ? el("span", "Refused", "badge no") : el("span", "Answered", "badge ok"));
+  box.append(el("p", d.answer, "answer-text"));
+  if (d.refused) box.append(el("div", "Reason: " + d.reason, "reason"));
+  $("result").replaceChildren(box);
+  if (d.citations && d.citations.length) {
+    $("result").append(el("h2", "Sources (each quote checked against its page)"));
+    for (const c of d.citations) {
+      const card = el("div", undefined, "cite");
+      card.append(el("span", `[${c.n}] ${c.document}`, "doc"),
+                  el("span", "page " + c.pages.join(", "), "page"),
+                  el("blockquote", c.quote));
+      $("result").append(card);
+    }
+  }
+  // Total time as the visitor saw it (search, model calls and checks), measured in the browser.
+  $("result").append(el("div", `Model: ${d.model || "unknown"} · answered in ${elapsed.toFixed(1)} s`, "meta"));
+}
+
+$("form").onsubmit = async (ev) => {
+  ev.preventDefault();
+  const question = $("question").value.trim();
+  if (!question) return showError("Type a question first.");
+  $("ask").disabled = true;
+  $("result").replaceChildren();
+  const t0 = Date.now();
+  $("status").textContent = "Working… 0 s";
+  timer = setInterval(() => {
+    $("status").textContent = `Working… ${Math.round((Date.now() - t0) / 1000)} s`;
+  }, 1000);
+  try {
+    const r = await fetch("/chat", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-API-Key": $("code").value },
+      body: JSON.stringify({ question }),
+    });
+    if (r.ok) render(await r.json(), (Date.now() - t0) / 1000);
+    else if (r.status === 401) showError("Wrong or missing access code.");
+    else if (r.status === 429) showError("Too many requests, wait a minute.");
+    else if (r.status === 503 || r.status === 504)
+      showError("The service is waking up; the first answer after a quiet spell can take up to a minute — try again.");
+    else showError(`Something went wrong (HTTP ${r.status}). Try again.`);
+  } catch (e) {
+    // Network failure or gateway timeout with no response.
+    showError("The service is waking up; the first answer after a quiet spell can take up to a minute — try again.");
+  } finally {
+    $("ask").disabled = false;
+  }
+};
+</script>
+</body>
+</html>
