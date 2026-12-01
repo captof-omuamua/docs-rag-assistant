@@ -32,6 +32,8 @@ searched at once:
 
 ### Live demo
 
+The demo is currently switched off.
+
 The deployed service has a one-page demo: type an access code, ask a question, see the answer
 with its page citations. A question about a made-up company is refused.
 
